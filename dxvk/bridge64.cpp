@@ -312,6 +312,9 @@ uint32_t draw_up(Context &c,bool indexed) {
 }
 struct Mapping{uint64_t guest;uint8_t *native;uint32_t row_pitch,slice_pitch,row_bytes,rows,slices;bool readonly;};
 std::map<std::pair<void*,uint32_t>,Mapping> mappings;
+/* Open lock count per buffer: a buffer may be locked again before it is unlocked (Direct3D allows nested buffer
+ * locks; the second lock gets the same memory), and only the last unlock unlocks the native buffer. */
+std::map<std::pair<void*,uint32_t>,uint32_t> buffer_nest;
 uint32_t rows_for(D3DFORMAT f,uint32_t h){return (f==D3DFMT_DXT1||f==D3DFMT_DXT2||f==D3DFMT_DXT3||f==D3DFMT_DXT4||f==D3DFMT_DXT5)?(h+3)/4:h;}
 uint32_t row_bytes(D3DFORMAT f,uint32_t w){switch(f){
   case D3DFMT_DXT1:return ((w+3)/4)*8;
@@ -355,14 +358,15 @@ void flush_mapping(const Mapping &m) {
  * the buffer as it was (zeros) and the meshes vanish. */
 uint32_t buffer_lock(Context &c,bool unlock) {
   auto key=std::make_pair(c.self,0u);bool vertex=c.kind==Kind::IDirect3DVertexBuffer9;
-  if(unlock){auto it=mappings.find(key);if(it==mappings.end())return D3DERR_INVALIDCALL;flush_mapping(it->second);HRESULT hr=vertex?static_cast<IDirect3DVertexBuffer9*>(c.self)->Unlock():static_cast<IDirect3DIndexBuffer9*>(c.self)->Unlock();if(SUCCEEDED(hr)){void_dxvk64_guest_free(it->second.guest);mappings.erase(it);}return hr;}
-  if(mappings.count(key))return D3DERR_INVALIDCALL;auto *out=memory<uint64_t>(c.a[2],1,true);if(!out)return D3DERR_INVALIDCALL;*out=0;
+  if(unlock){auto it=mappings.find(key);if(it==mappings.end())return D3DERR_INVALIDCALL;auto nest=buffer_nest.find(key);if(nest!=buffer_nest.end()&&nest->second>1){--nest->second;return S_OK;}flush_mapping(it->second);HRESULT hr=vertex?static_cast<IDirect3DVertexBuffer9*>(c.self)->Unlock():static_cast<IDirect3DIndexBuffer9*>(c.self)->Unlock();if(SUCCEEDED(hr)){void_dxvk64_guest_free(it->second.guest);mappings.erase(it);buffer_nest.erase(key);}return hr;}
+  if(mappings.count(key)){auto *nout=memory<uint64_t>(c.a[2],1,true);if(!nout)return D3DERR_INVALIDCALL;++buffer_nest[key];*nout=mappings.at(key).guest;return S_OK;}   /* nested lock: same memory, counted */
+  auto *out=memory<uint64_t>(c.a[2],1,true);if(!out)return D3DERR_INVALIDCALL;*out=0;
   uint32_t total=0;if(vertex){D3DVERTEXBUFFER_DESC d;HRESULT hr=static_cast<IDirect3DVertexBuffer9*>(c.self)->GetDesc(&d);if(FAILED(hr))return hr;total=d.Size;}else{D3DINDEXBUFFER_DESC d;HRESULT hr=static_cast<IDirect3DIndexBuffer9*>(c.self)->GetDesc(&d);if(FAILED(hr))return hr;total=d.Size;}
   uint32_t offset=uint32_t(c.a[0]),size=uint32_t(c.a[1]),flags=uint32_t(c.a[3])&~uint32_t(D3DLOCK_READONLY),length=size?size:total-offset;if(offset>total||length>total-offset||!length)return D3DERR_INVALIDCALL;
   void *p=nullptr;HRESULT hr=vertex?static_cast<IDirect3DVertexBuffer9*>(c.self)->Lock(offset,size,&p,flags):static_cast<IDirect3DIndexBuffer9*>(c.self)->Lock(offset,size,&p,flags);
   if(SUCCEEDED(hr)){
     /* D3DLOCK_DISCARD leaves the contents undefined: skip reading the old ones back from (uncached) GPU memory. */
-    try{auto m=(flags&D3DLOCK_DISCARD)?map_discard(p,length):map_memory(p,length,length,length,1,1,flags);retain_mapping(key,m);*out=m.guest;}
+    try{auto m=(flags&D3DLOCK_DISCARD)?map_discard(p,length):map_memory(p,length,length,length,1,1,flags);retain_mapping(key,m);buffer_nest[key]=1;*out=m.guest;}
     catch(...){HRESULT rollback=vertex?static_cast<IDirect3DVertexBuffer9*>(c.self)->Unlock():static_cast<IDirect3DIndexBuffer9*>(c.self)->Unlock();if(FAILED(rollback))void_dxvk64_host_log("native buffer Unlock rollback failed");throw;}
   }return hr;
 }
