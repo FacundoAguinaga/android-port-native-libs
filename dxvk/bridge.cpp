@@ -467,6 +467,25 @@ template<class T>uint32_t private_data(Context &c,T *p,const char *name) {
   if(!strcmp(name,"SetPrivateData")){if(c.a[3]&D3DSPD_IUNKNOWN)return D3DERR_INVALIDCALL;return p->SetPrivateData(guid,memory<const uint8_t>(c.a[1],c.a[2]),c.a[2],c.a[3]);}
   auto *length=memory<DWORD>(c.a[2],1,true);if(!length)return D3DERR_INVALIDCALL;return p->GetPrivateData(guid,memory<uint8_t>(c.a[1],*length,true),length);
 }
+// The device's hottest state and draw slots, called tens of thousands of times a frame, go straight to the method
+// with the arguments the generic dispatch would marshal (same conversions, same guest spans), skipping its
+// method-name lookups and tuple marshaling. None of them is a special method. Returns false for any other slot.
+bool hot_device_call(IDirect3DDevice9 *d,unsigned slot,const uint32_t *a,uint32_t &result) {
+  switch(slot) {
+    case 57:result=uint32_t(d->SetRenderState(D3DRENDERSTATETYPE(a[0]),a[1]));return true;
+    case 65:result=uint32_t(d->SetTexture(a[0],object<IDirect3DBaseTexture9>(a[1])));return true;
+    case 69:result=uint32_t(d->SetSamplerState(a[0],D3DSAMPLERSTATETYPE(a[1]),a[2]));return true;
+    case 82:result=uint32_t(d->DrawIndexedPrimitive(D3DPRIMITIVETYPE(a[0]),INT(a[1]),a[2],a[3],a[4],a[5]));return true;
+    case 87:result=uint32_t(d->SetVertexDeclaration(object<IDirect3DVertexDeclaration9>(a[0])));return true;
+    case 92:result=uint32_t(d->SetVertexShader(object<IDirect3DVertexShader9>(a[0])));return true;
+    case 94:result=uint32_t(d->SetVertexShaderConstantF(a[0],memory<const float>(a[1],size_t(a[2])*4),a[2]));return true;
+    case 100:result=uint32_t(d->SetStreamSource(a[0],object<IDirect3DVertexBuffer9>(a[1]),a[2],a[3]));return true;
+    case 104:result=uint32_t(d->SetIndices(object<IDirect3DIndexBuffer9>(a[0])));return true;
+    case 107:result=uint32_t(d->SetPixelShader(object<IDirect3DPixelShader9>(a[0])));return true;
+    case 109:result=uint32_t(d->SetPixelShaderConstantF(a[0],memory<const float>(a[1],size_t(a[2])*4),a[2]));return true;
+    default:return false;
+  }
+}
 }
 
 extern "C" int void_dxvk_get_display_mode(uint32_t *w,uint32_t *h,uint32_t *rate){*w=display_width;*h=display_height;*rate=60;return 1;}
@@ -544,6 +563,7 @@ extern "C" uint32_t void_dxvk_native_call(unsigned kind,void *native,unsigned sl
       query_polls.fetch_add(1,std::memory_order_relaxed);
       return static_cast<IDirect3DQuery9*>(native)->GetData(memory<uint8_t>(args[0],args[1],true),args[1],args[2]);
     }
+    if(Kind(kind)==Kind::IDirect3DDevice9){uint32_t result;if(hot_device_call(static_cast<IDirect3DDevice9*>(native),slot,args,result))return result;}
     Context c{Kind(kind),native,slot,args};const char *name=nullptr;
     switch(c.kind) {
 #include "bridge_special_names.inc"
